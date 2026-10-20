@@ -14,6 +14,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DATA_DIR = path.resolve(__dirname, '../../data');
 const STORE_PATH = path.join(DATA_DIR, 'mcal_store.json');
+const TELEMETRY_PATH = path.join(DATA_DIR, 'mcal_telemetry.json');
+const DEFAULT_TENANT = 'tenant-default';
 
 const INITIAL_PKM_BASELINE: PKMRecord[] = [
   {
@@ -121,12 +123,24 @@ const INITIAL_RCL_BASELINE: RCLEpisode[] = [
   },
 ];
 
+interface TelemetryState {
+  pciStats: MCALState['pciStats'];
+  latestTelemetry?: MCALOperationalTelemetry;
+}
+
+/**
+ * MCAL storage facade. Since the Phase 0 consolidation, the SQLite tenant
+ * store is the single system of record for ACR/RCL/PKM records. This class
+ * keeps only operational telemetry (PCI stats + latest pipeline telemetry)
+ * in a small JSON sidecar, and owns the one-time legacy JSON migration.
+ */
 export class MCALStorage {
-  private state: MCALState;
+  private telemetry: TelemetryState;
+  private migrationDone = false;
 
   constructor() {
     this.ensureDataDir();
-    this.state = this.loadFromDisk();
+    this.telemetry = this.loadTelemetry();
   }
 
   private ensureDataDir() {
@@ -135,60 +149,110 @@ export class MCALStorage {
     }
   }
 
-  private loadFromDisk(): MCALState {
-    try {
-      if (fs.existsSync(STORE_PATH)) {
-        const raw = fs.readFileSync(STORE_PATH, 'utf-8');
-        const parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.pkm) && Array.isArray(parsed.acr)) {
-          return parsed;
+  private loadTelemetry(): TelemetryState {
+    // Prefer the telemetry sidecar; fall back to stats in the legacy store.
+    for (const file of [TELEMETRY_PATH, STORE_PATH]) {
+      try {
+        if (fs.existsSync(file)) {
+          const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
+          if (parsed && parsed.pciStats) {
+            return { pciStats: parsed.pciStats, latestTelemetry: parsed.latestTelemetry };
+          }
         }
+      } catch {
+        // Try the next source.
       }
-    } catch (err) {
-      console.warn('[MCALStorage] Warning: Failed to parse store from disk, seeding baseline:', err);
     }
-
-    const baselineState: MCALState = {
-      acr: [],
-      rcl: [...INITIAL_RCL_BASELINE],
-      pkm: [...INITIAL_PKM_BASELINE],
+    return {
       pciStats: {
         totalSearches: 0,
         averagePrecision: 0.92,
         lastEvaluationAt: new Date().toISOString(),
       },
     };
-    this.persistToDisk(baselineState);
-    return baselineState;
   }
 
-  private persistToDisk(state: MCALState): void {
+  private persistTelemetry(): void {
     try {
       this.ensureDataDir();
-      const tmpPath = `${STORE_PATH}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf-8');
-      fs.renameSync(tmpPath, STORE_PATH);
+      const tmpPath = `${TELEMETRY_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(this.telemetry, null, 2), 'utf-8');
+      fs.renameSync(tmpPath, TELEMETRY_PATH);
     } catch (err) {
-      console.error('[MCALStorage] Error persisting MCAL state to disk:', err);
+      console.error('[MCALStorage] Error persisting telemetry:', err);
+    }
+  }
+
+  /**
+   * One-time migration: import records still living in the legacy JSON
+   * store (mcal_store.json) into the SQLite tenant store, then archive the
+   * legacy file as a timestamped backup. Safe to call repeatedly.
+   */
+  public migrateLegacyStore(): void {
+    if (this.migrationDone) return;
+    this.migrationDone = true;
+    try {
+      if (!fs.existsSync(STORE_PATH)) return;
+      const parsed = JSON.parse(fs.readFileSync(STORE_PATH, 'utf-8'));
+      if (!parsed) return;
+
+      const existingAcr = new Set(sqliteTenantStore.getACR(DEFAULT_TENANT).map(r => r.id));
+      const existingRcl = new Set(sqliteTenantStore.getRCL(DEFAULT_TENANT).map(r => r.id));
+      const existingPkm = new Set(sqliteTenantStore.getPKM(DEFAULT_TENANT).map(r => r.id));
+      let imported = 0;
+
+      for (const rec of parsed.acr || []) {
+        if (!existingAcr.has(rec.id)) { sqliteTenantStore.addACR(rec, DEFAULT_TENANT); imported++; }
+      }
+      for (const ep of parsed.rcl || []) {
+        if (!existingRcl.has(ep.id)) { sqliteTenantStore.addRCL(ep, DEFAULT_TENANT); imported++; }
+      }
+      for (const rec of parsed.pkm || []) {
+        if (!existingPkm.has(rec.id)) { sqliteTenantStore.addPKM(rec, DEFAULT_TENANT); imported++; }
+      }
+
+      const backup = `${STORE_PATH}.migrated-${Date.now()}`;
+      fs.renameSync(STORE_PATH, backup);
+      console.log(`[MCALStorage] Legacy JSON store migrated to SQLite (${imported} records imported). Backup kept at ${backup}`);
+    } catch (err) {
+      console.warn('[MCALStorage] Legacy migration skipped:', err);
     }
   }
 
   public getState(): MCALState {
-    return this.state;
+    return this.getTenantState(DEFAULT_TENANT);
   }
 
   public saveState(partial: Partial<MCALState>): MCALState {
-    this.state = {
-      ...this.state,
-      ...partial,
-    };
-    this.persistToDisk(this.state);
-    return this.state;
+    if (partial.pciStats || partial.latestTelemetry) {
+      this.telemetry = {
+        pciStats: partial.pciStats || this.telemetry.pciStats,
+        latestTelemetry: partial.latestTelemetry ?? this.telemetry.latestTelemetry,
+      };
+      this.persistTelemetry();
+    }
+    if (partial.acr) {
+      sqliteTenantStore.clearACR(DEFAULT_TENANT);
+      for (const rec of partial.acr) sqliteTenantStore.addACR(rec, DEFAULT_TENANT);
+    }
+    if (partial.rcl) {
+      const have = new Set(sqliteTenantStore.getRCL(DEFAULT_TENANT).map(r => r.id));
+      for (const ep of partial.rcl) {
+        if (!have.has(ep.id)) sqliteTenantStore.addRCL(ep, DEFAULT_TENANT);
+      }
+    }
+    if (partial.pkm) {
+      const have = new Set(sqliteTenantStore.getPKM(DEFAULT_TENANT).map(r => r.id));
+      for (const rec of partial.pkm) {
+        if (!have.has(rec.id)) sqliteTenantStore.addPKM(rec, DEFAULT_TENANT);
+      }
+    }
+    return this.getState();
   }
 
-  // --- ACR Operations ---
+  // --- ACR Operations (SQLite tenant store is the system of record) ---
   public getACR(): ACRRecord[] {
-    return this.state.acr;
+    return sqliteTenantStore.getACR(DEFAULT_TENANT);
   }
 
   public appendACR(record: Omit<ACRRecord, 'id' | 'estimatedTokens'>): ACRRecord {
@@ -200,22 +264,20 @@ export class MCALStorage {
       estimatedTokens,
     };
 
-    const newAcr = [...this.state.acr, newRecord];
-    this.state.acr = newAcr;
-    this.persistToDisk(this.state);
+    sqliteTenantStore.addACR(newRecord, DEFAULT_TENANT);
     return newRecord;
   }
 
   public compressOldestACRExchanges(keepTokenBudget: number = 3000): RCLEpisode | null {
-    let currentTokens = this.state.acr.reduce((acc, r) => acc + r.estimatedTokens, 0);
-    if (currentTokens <= keepTokenBudget || this.state.acr.length < 6) {
+    const acr = sqliteTenantStore.getACR(DEFAULT_TENANT);
+    const currentTokens = acr.reduce((acc, r) => acc + r.estimatedTokens, 0);
+    if (currentTokens <= keepTokenBudget || acr.length < 6) {
       return null;
     }
 
     // Identify exchanges to compress into RCL (take the oldest 4 messages)
-    const toCompressCount = Math.min(4, this.state.acr.length - 2);
-    const toCompress = this.state.acr.slice(0, toCompressCount);
-    const remainingAcr = this.state.acr.slice(toCompressCount);
+    const toCompressCount = Math.min(4, acr.length - 2);
+    const toCompress = acr.slice(0, toCompressCount);
 
     const startId = toCompress[0].id;
     const endId = toCompress[toCompress.length - 1].id;
@@ -242,41 +304,31 @@ export class MCALStorage {
       reintroducedCount: 0,
     };
 
-    this.state.acr = remainingAcr;
-    this.state.rcl = [episode, ...this.state.rcl].slice(0, 30);
-    this.persistToDisk(this.state);
+    for (const rec of toCompress) sqliteTenantStore.deleteACR(rec.id, DEFAULT_TENANT);
+    sqliteTenantStore.addRCL(episode, DEFAULT_TENANT);
     return episode;
   }
 
   public clearACR(): void {
-    this.state.acr = [];
-    this.persistToDisk(this.state);
+    sqliteTenantStore.clearACR(DEFAULT_TENANT);
   }
 
   // --- RCL Operations ---
   public getRCL(): RCLEpisode[] {
-    return this.state.rcl;
+    return sqliteTenantStore.getRCL(DEFAULT_TENANT);
   }
 
   public addRCLEpisode(episode: RCLEpisode): void {
-    this.state.rcl = [episode, ...this.state.rcl].slice(0, 40);
-    this.persistToDisk(this.state);
+    sqliteTenantStore.addRCL(episode, DEFAULT_TENANT);
   }
 
   public markRCLReintroduced(episodeId: string): void {
-    this.state.rcl = this.state.rcl.map(ep => 
-      ep.id === episodeId ? { ...ep, reintroducedCount: ep.reintroducedCount + 1 } : ep
-    );
-    this.persistToDisk(this.state);
+    sqliteTenantStore.incrementRCLReintroduced(episodeId, DEFAULT_TENANT);
   }
 
   // --- PKM Operations ---
   public getPKM(tenantId: string = 'tenant-default'): PKMRecord[] {
-    const sqliteRecords = sqliteTenantStore.getPKM(tenantId);
-    if (sqliteRecords && sqliteRecords.length > 0) {
-      return sqliteRecords;
-    }
-    return this.state.pkm;
+    return sqliteTenantStore.getPKM(tenantId);
   }
 
   public addPKMRecord(record: Omit<PKMRecord, 'id' | 'createdAt' | 'accessCount'>, tenantId: string = 'tenant-default'): PKMRecord {
@@ -284,77 +336,43 @@ export class MCALStorage {
       ...record,
     }, tenantId);
 
-    const newRecord: PKMRecord = sqliteSaved || {
+    return sqliteSaved || {
       ...record,
       id: `pkm-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
       createdAt: new Date().toISOString(),
       accessCount: 1,
     };
-
-    this.state.pkm = [newRecord, ...this.state.pkm];
-    this.persistToDisk(this.state);
-    return newRecord;
   }
 
   public updatePKMRecord(id: string, updates: Partial<PKMRecord>, tenantId: string = 'tenant-default'): PKMRecord | null {
     sqliteTenantStore.updatePKM(id, updates, tenantId);
-    const idx = this.state.pkm.findIndex(r => r.id === id);
-    if (idx === -1) return null;
-
-    const updated = {
-      ...this.state.pkm[idx],
-      ...updates,
-      lastVerifiedAt: new Date().toISOString(),
-    };
-    this.state.pkm[idx] = updated;
-    this.persistToDisk(this.state);
-    return updated;
+    return sqliteTenantStore.getPKM(tenantId).find(r => r.id === id) || null;
   }
 
   public deletePKMRecord(id: string, tenantId: string = 'tenant-default'): boolean {
+    if (!sqliteTenantStore.getPKM(tenantId).some(r => r.id === id)) return false;
     sqliteTenantStore.deletePKM(id, tenantId);
-    const lenBefore = this.state.pkm.length;
-    this.state.pkm = this.state.pkm.filter(r => r.id !== id);
-    const deleted = this.state.pkm.length < lenBefore;
-    if (deleted) {
-      this.persistToDisk(this.state);
-    }
-    return deleted;
+    return !sqliteTenantStore.getPKM(tenantId).some(r => r.id === id);
   }
 
   public incrementPKMAccess(ids: string[]): void {
-    const set = new Set(ids);
-    this.state.pkm = this.state.pkm.map(r => {
-      if (set.has(r.id)) {
-        return { ...r, accessCount: r.accessCount + 1 };
-      }
-      return r;
-    });
-    this.persistToDisk(this.state);
+    sqliteTenantStore.incrementPKMAccess(ids, DEFAULT_TENANT);
   }
 
   // --- Tenant-Isolated Management ---
   public getTenantState(tenantId: string = 'tenant-default'): MCALState {
-    const pkm = sqliteTenantStore.getPKM(tenantId);
-    const acr = sqliteTenantStore.getACR(tenantId);
-    const rcl = sqliteTenantStore.getRCL(tenantId);
-
     return {
-      acr: acr.length > 0 ? acr : this.state.acr,
-      rcl: rcl.length > 0 ? rcl : this.state.rcl,
-      pkm: pkm.length > 0 ? pkm : this.state.pkm,
-      pciStats: this.state.pciStats,
-      latestTelemetry: this.state.latestTelemetry,
+      acr: sqliteTenantStore.getACR(tenantId),
+      rcl: sqliteTenantStore.getRCL(tenantId),
+      pkm: sqliteTenantStore.getPKM(tenantId),
+      pciStats: this.telemetry.pciStats,
+      latestTelemetry: this.telemetry.latestTelemetry,
     };
   }
 
   public purgeTenantData(tenantId: string): boolean {
-    const purged = sqliteTenantStore.purgeTenant(tenantId);
-    if (tenantId === 'tenant-default') {
-      this.state.acr = [];
-      this.persistToDisk(this.state);
-    }
-    return purged;
+    // SQLite is the only record store, so purging there purges everywhere.
+    return sqliteTenantStore.purgeTenant(tenantId);
   }
 
   public exportTenantData(tenantId: string): any {
@@ -363,37 +381,45 @@ export class MCALStorage {
 
   // --- Telemetry & Stats ---
   public setLatestTelemetry(telemetry: MCALOperationalTelemetry): void {
-    this.state.latestTelemetry = telemetry;
-    this.persistToDisk(this.state);
+    this.telemetry.latestTelemetry = telemetry;
+    this.persistTelemetry();
   }
 
   public updatePCIStats(precision: number): void {
-    const prevSearches = this.state.pciStats.totalSearches || 0;
-    const prevAvg = this.state.pciStats.averagePrecision || 0.9;
+    const prevSearches = this.telemetry.pciStats.totalSearches || 0;
+    const prevAvg = this.telemetry.pciStats.averagePrecision || 0.9;
     const newAvg = (prevAvg * prevSearches + precision) / (prevSearches + 1);
 
-    this.state.pciStats = {
+    this.telemetry.pciStats = {
       totalSearches: prevSearches + 1,
       averagePrecision: Math.round(newAvg * 100) / 100,
       lastEvaluationAt: new Date().toISOString(),
     };
-    this.persistToDisk(this.state);
+    this.persistTelemetry();
   }
 
   // Reset & Export
   public resetToBaseline(): MCALState {
-    this.state = {
-      acr: [],
-      rcl: [...INITIAL_RCL_BASELINE],
-      pkm: [...INITIAL_PKM_BASELINE],
+    // Reset the default tenant in the SQLite system of record.
+    sqliteTenantStore.clearACR(DEFAULT_TENANT);
+    for (const ep of sqliteTenantStore.getRCL(DEFAULT_TENANT)) {
+      sqliteTenantStore.deleteRCL(ep.id, DEFAULT_TENANT);
+    }
+    for (const rec of sqliteTenantStore.getPKM(DEFAULT_TENANT)) {
+      sqliteTenantStore.deletePKM(rec.id, DEFAULT_TENANT);
+    }
+    for (const ep of INITIAL_RCL_BASELINE) sqliteTenantStore.addRCL(ep, DEFAULT_TENANT);
+    for (const rec of INITIAL_PKM_BASELINE) sqliteTenantStore.addPKM(rec, DEFAULT_TENANT);
+
+    this.telemetry = {
       pciStats: {
         totalSearches: 0,
         averagePrecision: 0.92,
         lastEvaluationAt: new Date().toISOString(),
       },
     };
-    this.persistToDisk(this.state);
-    return this.state;
+    this.persistTelemetry();
+    return this.getState();
   }
 }
 
