@@ -433,8 +433,10 @@ class SQLiteTenantStore {
       ]
     );
 
-    // Enforce token budget: evict oldest if total tokens > 2000
-    this.enforceACRBudget(tenantId, 2000);
+    // Safety valve only: ACR compaction is owned by the pipeline compression
+    // step, which preserves evicted exchanges as RCL episodes. This generous
+    // ceiling prevents unbounded growth without silently dropping memory.
+    this.enforceACRBudget(tenantId, 100000);
     this.persist();
   }
 
@@ -458,14 +460,63 @@ class SQLiteTenantStore {
     this.persist();
   }
 
+  public deleteACR(id: string, tenantId: string = 'tenant-default'): void {
+    if (!this.db) return;
+    this.db.run('DELETE FROM acr_registers WHERE id = ? AND tenant_id = ?', [id, tenantId]);
+    this.persist();
+  }
+
+  public deleteRCL(id: string, tenantId: string = 'tenant-default'): void {
+    if (!this.db) return;
+    this.db.run('DELETE FROM rcl_episodes WHERE id = ? AND tenant_id = ?', [id, tenantId]);
+    this.persist();
+  }
+
+  private extendedColumnsReady = false;
+
+  // Columns added after the original schema shipped; added lazily so both
+  // new and existing database files work without a separate migration step.
+  private ensureExtendedColumns(): void {
+    if (!this.db || this.extendedColumnsReady) return;
+    this.extendedColumnsReady = true;
+    for (const ddl of [
+      'ALTER TABLE rcl_episodes ADD COLUMN reintroduced_count INTEGER DEFAULT 0',
+      'ALTER TABLE rcl_episodes ADD COLUMN feed_deltas_json TEXT',
+      'ALTER TABLE rcl_episodes ADD COLUMN source_start_id TEXT',
+      'ALTER TABLE rcl_episodes ADD COLUMN source_end_id TEXT',
+      'ALTER TABLE rcl_episodes ADD COLUMN source_count INTEGER DEFAULT 2',
+      'ALTER TABLE pkm_facts ADD COLUMN access_count INTEGER DEFAULT 1',
+    ]) {
+      try { this.db.run(ddl); } catch { /* column already exists */ }
+    }
+  }
+
+  public incrementPKMAccess(ids: string[], tenantId: string = 'tenant-default'): void {
+    if (!this.db || ids.length === 0) return;
+    this.ensureExtendedColumns();
+    for (const id of ids) {
+      this.db.run('UPDATE pkm_facts SET access_count = COALESCE(access_count, 1) + 1 WHERE id = ? AND tenant_id = ?', [id, tenantId]);
+    }
+    this.persist();
+  }
+
+  public incrementRCLReintroduced(id: string, tenantId: string = 'tenant-default'): void {
+    if (!this.db) return;
+    this.ensureExtendedColumns();
+    this.db.run('UPDATE rcl_episodes SET reintroduced_count = COALESCE(reintroduced_count, 0) + 1 WHERE id = ? AND tenant_id = ?', [id, tenantId]);
+    this.persist();
+  }
+
   // ==========================================
   // RCL (Recursive Context Ledger)
   // ==========================================
 
   public getRCL(tenantId: string = 'tenant-default'): RCLEpisode[] {
     if (!this.db) return [];
+    this.ensureExtendedColumns();
     const stmt = this.db.prepare(`
-      SELECT id, summary, decisions_json, questions_json, compression_ratio, created_at
+      SELECT id, summary, decisions_json, questions_json, compression_ratio, created_at,
+             reintroduced_count, feed_deltas_json, source_start_id, source_end_id, source_count
       FROM rcl_episodes
       WHERE tenant_id = ?
       ORDER BY created_at DESC
@@ -480,20 +531,21 @@ class SQLiteTenantStore {
       summary: row[1] as string,
       keyDecisions: JSON.parse(row[2] as string || '[]'),
       unresolvedQuestions: JSON.parse(row[3] as string || '[]'),
-      feedDeltas: [],
+      feedDeltas: JSON.parse(row[7] as string || '[]'),
       compressionRatio: row[4] as number,
-      reintroducedCount: 0,
+      reintroducedCount: row[6] as number || 0,
       timestamp: row[5] as string,
-      sourceMessageRange: { startId: 'auto', endId: 'auto', messageCount: 2 },
+      sourceMessageRange: { startId: row[8] as string || 'auto', endId: row[9] as string || 'auto', messageCount: row[10] as number || 2 },
     }));
   }
 
   public addRCL(episode: RCLEpisode, tenantId: string = 'tenant-default'): void {
     if (!this.db) return;
+    this.ensureExtendedColumns();
     const vec = this.generateEmbedding(episode.summary + ' ' + episode.keyDecisions.join(' '));
     this.db.run(
-      `INSERT INTO rcl_episodes (id, tenant_id, summary, decisions_json, questions_json, compression_ratio, embedding_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO rcl_episodes (id, tenant_id, summary, decisions_json, questions_json, compression_ratio, embedding_json, created_at, reintroduced_count, feed_deltas_json, source_start_id, source_end_id, source_count)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         episode.id,
         tenantId,
@@ -503,6 +555,11 @@ class SQLiteTenantStore {
         episode.compressionRatio,
         JSON.stringify(vec),
         episode.timestamp,
+        episode.reintroducedCount || 0,
+        JSON.stringify(episode.feedDeltas || []),
+        episode.sourceMessageRange?.startId || 'auto',
+        episode.sourceMessageRange?.endId || 'auto',
+        episode.sourceMessageRange?.messageCount ?? 2,
       ]
     );
     this.persist();
@@ -514,10 +571,11 @@ class SQLiteTenantStore {
 
   public getPKM(tenantId: string = 'tenant-default'): PKMRecord[] {
     if (!this.db) return [];
+    this.ensureExtendedColumns();
     const stmt = this.db.prepare(`
       SELECT id, key, value, category, provenance, retrieval_relevance, source_reliability,
              factual_verification, status, contradiction_notes, relation_subject, relation_predicate,
-             relation_object, last_verified_at, created_at
+             relation_object, last_verified_at, created_at, access_count
       FROM pkm_facts
       WHERE tenant_id = ?
       ORDER BY created_at DESC
@@ -543,7 +601,7 @@ class SQLiteTenantStore {
       relationObject: row[12] as string || undefined,
       lastVerifiedAt: row[13] as string,
       createdAt: row[14] as string,
-      accessCount: 1,
+      accessCount: row[15] as number ?? 1,
     }));
   }
 
