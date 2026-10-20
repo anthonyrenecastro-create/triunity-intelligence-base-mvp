@@ -57,7 +57,11 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
 // executing (Phase 0: database initialization completes first).
 let dbReady = false;
 const dbReadyPromise = sqliteTenantStore.ensureReady()
-  .then(() => { dbReady = true; })
+  .then(() => {
+    dbReady = true;
+    // Phase 0 consolidation: import any legacy JSON-store records once.
+    mcalStorage.migrateLegacyStore();
+  })
   .catch(err => console.error('[Server] SQLite Tenant init failed:', err));
 
 app.use('/api', (req: Request, res: Response, next: NextFunction) => {
