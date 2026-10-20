@@ -7,8 +7,8 @@ import {
   RCLEpisode,
   PKMRecord,
   MCALOperationalTelemetry,
-} from './types';
-import { sqliteTenantStore } from './sqliteStorage';
+} from './types.js';
+import { sqliteTenantStore } from './sqliteStorage.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
