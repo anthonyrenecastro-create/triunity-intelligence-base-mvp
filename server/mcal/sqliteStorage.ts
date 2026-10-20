@@ -392,15 +392,18 @@ class SQLiteTenantStore {
 
   public getACR(tenantId: string = 'tenant-default'): ACRRecord[] {
     if (!this.db) return [];
-    const res = this.db.exec(`
+    const stmt = this.db.prepare(`
       SELECT id, role, content, tokens, euler_theta, created_at
       FROM acr_registers
-      WHERE tenant_id = '${tenantId}'
+      WHERE tenant_id = ?
       ORDER BY created_at ASC
     `);
+    stmt.bind([tenantId]);
+    const values: any[][] = [];
+    while (stmt.step()) values.push(stmt.get());
+    stmt.free();
 
-    if (!res || !res[0]) return [];
-    return res[0].values.map(row => ({
+    return values.map(row => ({
       id: row[0] as string,
       role: row[1] as any,
       content: row[2] as string,
@@ -461,15 +464,18 @@ class SQLiteTenantStore {
 
   public getRCL(tenantId: string = 'tenant-default'): RCLEpisode[] {
     if (!this.db) return [];
-    const res = this.db.exec(`
+    const stmt = this.db.prepare(`
       SELECT id, summary, decisions_json, questions_json, compression_ratio, created_at
       FROM rcl_episodes
-      WHERE tenant_id = '${tenantId}'
+      WHERE tenant_id = ?
       ORDER BY created_at DESC
     `);
+    stmt.bind([tenantId]);
+    const values: any[][] = [];
+    while (stmt.step()) values.push(stmt.get());
+    stmt.free();
 
-    if (!res || !res[0]) return [];
-    return res[0].values.map(row => ({
+    return values.map(row => ({
       id: row[0] as string,
       summary: row[1] as string,
       keyDecisions: JSON.parse(row[2] as string || '[]'),
@@ -508,17 +514,20 @@ class SQLiteTenantStore {
 
   public getPKM(tenantId: string = 'tenant-default'): PKMRecord[] {
     if (!this.db) return [];
-    const res = this.db.exec(`
+    const stmt = this.db.prepare(`
       SELECT id, key, value, category, provenance, retrieval_relevance, source_reliability,
              factual_verification, status, contradiction_notes, relation_subject, relation_predicate,
              relation_object, last_verified_at, created_at
       FROM pkm_facts
-      WHERE tenant_id = '${tenantId}'
+      WHERE tenant_id = ?
       ORDER BY created_at DESC
     `);
+    stmt.bind([tenantId]);
+    const values: any[][] = [];
+    while (stmt.step()) values.push(stmt.get());
+    stmt.free();
 
-    if (!res || !res[0]) return [];
-    return res[0].values.map(row => ({
+    return values.map(row => ({
       id: row[0] as string,
       key: row[1] as string,
       value: row[2] as string,
@@ -667,14 +676,18 @@ class SQLiteTenantStore {
     const results: VectorSearchResult[] = [];
 
     // Search PKM facts
-    const pkmRes = this.db.exec(`
+    const pkmStmt = this.db.prepare(`
       SELECT id, key, value, category, provenance, status, contradiction_notes, embedding_json
       FROM pkm_facts
-      WHERE tenant_id = '${tenantId}' AND status != 'superseded'
+      WHERE tenant_id = ? AND status != 'superseded'
     `);
+    pkmStmt.bind([tenantId]);
+    const pkmValues: any[][] = [];
+    while (pkmStmt.step()) pkmValues.push(pkmStmt.get());
+    pkmStmt.free();
 
-    if (pkmRes && pkmRes[0]) {
-      for (const row of pkmRes[0].values) {
+    if (pkmValues.length) {
+      for (const row of pkmValues) {
         const id = row[0] as string;
         const key = row[1] as string;
         const val = row[2] as string;
@@ -703,14 +716,18 @@ class SQLiteTenantStore {
     }
 
     // Search RCL episodes
-    const rclRes = this.db.exec(`
+    const rclStmt = this.db.prepare(`
       SELECT id, summary, decisions_json, embedding_json
       FROM rcl_episodes
-      WHERE tenant_id = '${tenantId}'
+      WHERE tenant_id = ?
     `);
+    rclStmt.bind([tenantId]);
+    const rclValues: any[][] = [];
+    while (rclStmt.step()) rclValues.push(rclStmt.get());
+    rclStmt.free();
 
-    if (rclRes && rclRes[0]) {
-      for (const row of rclRes[0].values) {
+    if (rclValues.length) {
+      for (const row of rclValues) {
         const id = row[0] as string;
         const summary = row[1] as string;
         const embed = JSON.parse(row[3] as string || '[]');
