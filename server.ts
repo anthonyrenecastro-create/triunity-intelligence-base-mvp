@@ -8,6 +8,8 @@ import { realFinanceOrchestrator } from './server/finance/realFeeds';
 import { ablationEngine } from './server/ablation/ablationEngine';
 import { sqliteTenantStore } from './server/mcal/sqliteStorage';
 import { ownerAuth, requireOwner, OWNER_COOKIE_NAME } from './server/auth/ownerAuth';
+import { connectionRegistry, capabilityRegistry, gateway, adapters } from './server/connectivity/index';
+import { verifyWebhookSignature } from './server/connectivity/adapters/webhookAdapter';
 
 dotenv.config();
 
@@ -589,6 +591,118 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     console.error('[Triunity/MCAL] Pipeline processing error:', error);
     res.status(500).json({ error: error.message || 'Internal MCAL Pipeline Error' });
   }
+});
+
+// ==========================================
+// UICL Connectivity + Trusted Execution Gateway (Phase 1/3)
+// ==========================================
+app.get('/api/connectivity/connections', (req: Request, res: Response) => {
+  const tenantId = (req.query.tenantId as string) || 'tenant-default';
+  res.json({ connections: connectionRegistry.list(tenantId) });
+});
+
+app.get('/api/connectivity/capabilities', (req: Request, res: Response) => {
+  const connectionId = req.query.connectionId as string | undefined;
+  res.json({ capabilities: capabilityRegistry.list(connectionId) });
+});
+
+app.post('/api/connectivity/connections', requireOwner, (req: Request, res: Response) => {
+  const { id, name, kind, baseUrl, authEnvRef, settings, tenantId } = req.body || {};
+  if (!id || !name || !kind) {
+    res.status(400).json({ error: 'id, name and kind are required' });
+    return;
+  }
+  const conn = connectionRegistry.register({
+    id, name, kind, baseUrl, authEnvRef, settings,
+    tenantId: tenantId || 'tenant-default',
+  });
+  res.json({ success: true, connection: conn });
+});
+
+app.post('/api/connectivity/connections/:id/health', requireOwner, async (req: Request, res: Response) => {
+  const conn = connectionRegistry.get(req.params.id);
+  if (!conn) {
+    res.status(404).json({ error: 'Connection not found' });
+    return;
+  }
+  const adapter = adapters.get(conn.kind);
+  if (!adapter) {
+    res.status(400).json({ error: `No adapter registered for kind '${conn.kind}'` });
+    return;
+  }
+  const ctx = {
+    tenantId: conn.tenantId,
+    actorId: 'owner',
+    timeoutMs: 10000,
+    secret: (envRef: string) => process.env[envRef],
+  };
+  const health = await adapter.healthCheck(conn, ctx);
+  const updated = connectionRegistry.setHealth(conn.id, health.healthy, health.detail);
+  res.json({ success: true, healthy: health.healthy, detail: health.detail, connection: updated });
+});
+
+app.post('/api/connectivity/connections/:id/discover', requireOwner, async (req: Request, res: Response) => {
+  const conn = connectionRegistry.get(req.params.id);
+  if (!conn) {
+    res.status(404).json({ error: 'Connection not found' });
+    return;
+  }
+  const adapter = adapters.get(conn.kind);
+  if (!adapter) {
+    res.status(400).json({ error: `No adapter registered for kind '${conn.kind}'` });
+    return;
+  }
+  const ctx = {
+    tenantId: conn.tenantId,
+    actorId: 'owner',
+    timeoutMs: 10000,
+    secret: (envRef: string) => process.env[envRef],
+  };
+  const caps = await adapter.discover(conn, ctx);
+  capabilityRegistry.registerMany(caps);
+  res.json({ success: true, capabilities: caps });
+});
+
+app.post('/api/connectivity/execute', requireOwner, async (req: Request, res: Response) => {
+  const { capabilityId, input, tenantId, timeoutMs } = req.body || {};
+  if (!capabilityId) {
+    res.status(400).json({ error: 'capabilityId is required' });
+    return;
+  }
+  const evidence = await gateway.execute({
+    capabilityId,
+    input: input || {},
+    actorId: 'owner',
+    tenantId: tenantId || 'tenant-default',
+    ownerAuthenticated: true,
+    timeoutMs,
+  });
+  res.status(evidence.ok ? 200 : 422).json(evidence);
+});
+
+app.get('/api/connectivity/audit', requireOwner, (req: Request, res: Response) => {
+  res.json({ audit: gateway.listAudit(100) });
+});
+
+// Inbound webhook receiver: authenticated by HMAC signature, not owner session.
+app.post('/api/connectivity/webhooks/:connectionId', async (req: Request, res: Response) => {
+  const conn = connectionRegistry.get(req.params.connectionId);
+  if (!conn || conn.kind !== 'webhook') {
+    res.status(404).json({ error: 'Webhook connection not found' });
+    return;
+  }
+  const secret = conn.authEnvRef ? process.env[conn.authEnvRef] : undefined;
+  if (!secret) {
+    res.status(503).json({ error: 'Webhook signing secret is not configured' });
+    return;
+  }
+  const signature = (req.headers['x-triunity-signature'] as string) || '';
+  const rawBody = JSON.stringify(req.body || {});
+  if (!verifyWebhookSignature(secret, rawBody, signature)) {
+    res.status(401).json({ error: 'Invalid webhook signature' });
+    return;
+  }
+  res.json({ success: true, received: true, connectionId: conn.id, receivedAt: new Date().toISOString() });
 });
 
 // Setup Vite middleware in dev or static files in production
