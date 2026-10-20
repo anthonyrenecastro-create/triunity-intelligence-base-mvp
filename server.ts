@@ -1,4 +1,4 @@
-import express, { Request, Response } from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import path from 'path';
@@ -7,6 +7,7 @@ import { mcalController, mcalStorage, predictiveIndex } from './server/mcal/inde
 import { realFinanceOrchestrator } from './server/finance/realFeeds';
 import { ablationEngine } from './server/ablation/ablationEngine';
 import { sqliteTenantStore } from './server/mcal/sqliteStorage';
+import { ownerAuth, requireOwner, OWNER_COOKIE_NAME } from './server/auth/ownerAuth';
 
 dotenv.config();
 
@@ -16,10 +17,85 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
-app.use(express.json());
+app.disable('x-powered-by');
 
-// Initialize SQLite tenant store
-sqliteTenantStore.ensureReady().catch(err => console.error('[Server] SQLite Tenant init failed:', err));
+// Baseline security headers (API and SPA are same-origin)
+app.use((req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
+
+app.use(express.json({ limit: '256kb' }));
+
+// Minimal request log: method, path, status, duration. Never bodies or secrets.
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const start = Date.now();
+  res.on('finish', () => {
+    console.log(`[HTTP] ${req.method} ${req.path} ${res.statusCode} ${Date.now() - start}ms`);
+  });
+  next();
+});
+
+// Basic per-IP throttle for API routes (300 requests/minute)
+const apiHits = new Map<string, number[]>();
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  const ip = req.ip || 'unknown';
+  const now = Date.now();
+  const hits = (apiHits.get(ip) || []).filter(t => now - t < 60_000);
+  if (hits.length >= 300) {
+    res.status(429).json({ error: 'Too many requests. Slow down.' });
+    return;
+  }
+  hits.push(now);
+  apiHits.set(ip, hits);
+  next();
+});
+
+// Initialize SQLite tenant store. API routes wait for readiness before
+// executing (Phase 0: database initialization completes first).
+let dbReady = false;
+const dbReadyPromise = sqliteTenantStore.ensureReady()
+  .then(() => { dbReady = true; })
+  .catch(err => console.error('[Server] SQLite Tenant init failed:', err));
+
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  if (!dbReady && req.path !== '/health') {
+    res.status(503).json({ error: 'Database is still initializing. Retry shortly.' });
+    return;
+  }
+  next();
+});
+
+// Owner authentication (single-owner deployments)
+app.get('/api/auth/status', (req: Request, res: Response) => {
+  res.json({
+    configured: ownerAuth.enabled,
+    authenticated: Boolean(ownerAuth.resolve(req.headers.cookie)),
+  });
+});
+
+app.post('/api/auth/login', (req: Request, res: Response) => {
+  if (!ownerAuth.enabled) {
+    res.status(503).json({ error: 'Owner login is not configured. Set BASE_OWNER_PASSWORD (16+ chars) and BASE_SESSION_SECRET (32+ chars).' });
+    return;
+  }
+  try {
+    const { cookieValue } = ownerAuth.login(req.body?.password);
+    const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+    res.setHeader('Set-Cookie', `${OWNER_COOKIE_NAME}=${cookieValue}; HttpOnly; Path=/; SameSite=Lax; Max-Age=28800${secure}`);
+    res.json({ authenticated: true });
+  } catch {
+    res.status(401).json({ error: 'Invalid credentials.' });
+  }
+});
+
+app.post('/api/auth/logout', requireOwner, (req: Request, res: Response) => {
+  ownerAuth.logout(req.headers.cookie);
+  res.setHeader('Set-Cookie', `${OWNER_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0`);
+  res.json({ authenticated: false });
+});
 
 // 5 External Continuous Feeds
 export interface FeedState {
@@ -143,20 +219,20 @@ app.get('/api/finance/live', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/finance/refresh', async (req: Request, res: Response) => {
+app.post('/api/finance/refresh', requireOwner, async (req: Request, res: Response) => {
   const result = await realFinanceOrchestrator.refreshFeeds();
   activeFeeds.finance = result.instruments;
   res.json({ success: true, instruments: activeFeeds.finance, timestamp: new Date().toISOString() });
 });
 
-app.post('/api/finance/config', (req: Request, res: Response) => {
+app.post('/api/finance/config', requireOwner, (req: Request, res: Response) => {
   const { alphaVantage, coinMarketCap } = req.body;
   realFinanceOrchestrator.setCustomApiKeys({ alphaVantage, coinMarketCap });
   res.json({ success: true, message: 'Finance provider credentials updated' });
 });
 
 // 5-Mode Empirical Ablation Benchmark Runner
-app.post('/api/ablation/run', async (req: Request, res: Response) => {
+app.post('/api/ablation/run', requireOwner, async (req: Request, res: Response) => {
   try {
     const { query, tenantId } = req.body;
     const testQuery = query || 'What is Bitcoin\'s supply schedule and how does the Euler Governor prevent hallucinations in financial retrieval?';
@@ -169,11 +245,11 @@ app.post('/api/ablation/run', async (req: Request, res: Response) => {
 });
 
 // Multi-Tenant Isolation Endpoints
-app.get('/api/tenants', (req: Request, res: Response) => {
+app.get('/api/tenants', requireOwner, (req: Request, res: Response) => {
   res.json({ tenants: sqliteTenantStore.listTenants() });
 });
 
-app.post('/api/tenants', (req: Request, res: Response) => {
+app.post('/api/tenants', requireOwner, (req: Request, res: Response) => {
   const { tenantId, name, retentionDays } = req.body;
   if (!tenantId || !name) {
     res.status(400).json({ error: 'tenantId and name are required' });
@@ -183,13 +259,13 @@ app.post('/api/tenants', (req: Request, res: Response) => {
   res.json({ success: created, tenants: sqliteTenantStore.listTenants() });
 });
 
-app.post('/api/tenants/:id/purge', (req: Request, res: Response) => {
+app.post('/api/tenants/:id/purge', requireOwner, (req: Request, res: Response) => {
   const { id } = req.params;
   const success = mcalStorage.purgeTenantData(id);
   res.json({ success, message: `Tenant ${id} memory purged successfully` });
 });
 
-app.get('/api/tenants/:id/export', (req: Request, res: Response) => {
+app.get('/api/tenants/:id/export', requireOwner, (req: Request, res: Response) => {
   const { id } = req.params;
   const data = mcalStorage.exportTenantData(id);
   if (!data) {
@@ -201,7 +277,7 @@ app.get('/api/tenants/:id/export', (req: Request, res: Response) => {
   res.json(data);
 });
 
-app.post('/api/feeds/update', (req: Request, res: Response) => {
+app.post('/api/feeds/update', requireOwner, (req: Request, res: Response) => {
   const { type, item } = req.body;
   if (type === 'finance' && item) {
     activeFeeds.finance.unshift(item);
@@ -315,7 +391,7 @@ app.post('/api/chatsorter/search', (req: Request, res: Response) => {
 });
 
 // PKM Management: Add record with tenant isolation and contradiction check
-app.post('/api/mcal/pkm', (req: Request, res: Response) => {
+app.post('/api/mcal/pkm', requireOwner, (req: Request, res: Response) => {
   const { key, value, category, provenance, relationSubject, relationPredicate, relationObject, tenantId } = req.body;
   if (!key || !value) {
     res.status(400).json({ error: 'Key and Value are required' });
@@ -342,7 +418,7 @@ app.post('/api/mcal/pkm', (req: Request, res: Response) => {
 });
 
 // PKM Management: Update record
-app.post('/api/mcal/pkm/:id/update', (req: Request, res: Response) => {
+app.post('/api/mcal/pkm/:id/update', requireOwner, (req: Request, res: Response) => {
   const { id } = req.params;
   const { tenantId, ...updates } = req.body;
   const updated = mcalStorage.updatePKMRecord(id, updates, tenantId || 'tenant-default');
@@ -354,7 +430,7 @@ app.post('/api/mcal/pkm/:id/update', (req: Request, res: Response) => {
 });
 
 // PKM Management: Delete record
-app.delete('/api/mcal/pkm/:id', (req: Request, res: Response) => {
+app.delete('/api/mcal/pkm/:id', requireOwner, (req: Request, res: Response) => {
   const { id } = req.params;
   const tenantId = (req.query.tenantId as string) || (req.body?.tenantId as string) || 'tenant-default';
   const deleted = mcalStorage.deletePKMRecord(id, tenantId);
@@ -362,33 +438,33 @@ app.delete('/api/mcal/pkm/:id', (req: Request, res: Response) => {
 });
 
 // ACR Management: Trigger episodic compression
-app.post('/api/mcal/compress', (req: Request, res: Response) => {
+app.post('/api/mcal/compress', requireOwner, (req: Request, res: Response) => {
   const { thresholdTokens } = req.body;
   const episode = mcalStorage.compressOldestACRExchanges(thresholdTokens || 500);
   res.json({ success: true, episode, state: mcalController.getState() });
 });
 
 // Clear ACR (working memory reset)
-app.post('/api/mcal/clear', (req: Request, res: Response) => {
+app.post('/api/mcal/clear', requireOwner, (req: Request, res: Response) => {
   mcalStorage.clearACR();
   res.json({ success: true, state: mcalController.getState() });
 });
 
 // Reset entire MCAL to baseline
-app.post('/api/mcal/reset', (req: Request, res: Response) => {
+app.post('/api/mcal/reset', requireOwner, (req: Request, res: Response) => {
   const state = mcalStorage.resetToBaseline();
   res.json({ success: true, state });
 });
 
 // Export MCAL memory snapshot as JSON
-app.get('/api/mcal/export', (req: Request, res: Response) => {
+app.get('/api/mcal/export', requireOwner, (req: Request, res: Response) => {
   res.setHeader('Content-Type', 'application/json');
   res.setHeader('Content-Disposition', 'attachment; filename="mcal_memory_export.json"');
   res.json(mcalController.getState());
 });
 
 // Planted Contradiction Audit Verification Test endpoint
-app.post('/api/mcal/test-contradiction', async (req: Request, res: Response) => {
+app.post('/api/mcal/test-contradiction', requireOwner, async (req: Request, res: Response) => {
   try {
     const testPrompt = req.body.prompt || 'Explain Bitcoin’s consensus mechanism and supply dynamics.';
     const result = await mcalController.executePipeline(
@@ -513,6 +589,8 @@ app.post('/api/chat', async (req: Request, res: Response) => {
 
 // Setup Vite middleware in dev or static files in production
 async function startServer() {
+  // Do not accept traffic until the tenant database has finished initializing.
+  await dbReadyPromise;
   const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {
